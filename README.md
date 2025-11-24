@@ -1,46 +1,87 @@
-#AWS Cognito Backup & Restore 
+# AWS Cognito Backup & Restore
 
-#### AWS Cognito doesn't support disaster recovery (updated to March 20th, 2023). </b>Therefore we had to create this AWS Cognito (user pool backup and restore). This tool backup the desired user pool (users and groups) on fixed scheduled time using EventBridge event and store the backup file in S3 bucket. 
+AWS Cognito **does not provide native snapshot or disaster recovery support** (as of March 20, 2023), so this project implements a simple, automated **backup & restore mechanism** for Cognito User Pools.
 
-#### Requirements
+The solution:
 
-##### General
-- Backup and restore will be done on the same region ONLY.
+- **Backs up** all users (and optionally groups) from a Cognito User Pool to an **S3 bucket** on a fixed schedule.
+- **Restores** the User Pool on demand from the **latest backup** stored in S3.
+- Uses **S3 versioning + lifecycle policies** to keep backups for up to **30 days** and then automatically delete older ones.
 
-##### Backup
-- Backup will be done every day on fixed hour (total number of backup files will not be greater than 30 files per section - users and groups).
-- In S3, backup files will have retention time of 30 days (this is the minimum of S3 Standard retention time)<sup>1</sup>.
-- In addition to users and groups backup files we are maintaining 2 'latest' files which holds the latest backup file names (sort of pointer for better performance fetching the latest backup files).
+---
 
-##### Restore
-- Restore process will be done on demand.
-- Restore will be done using the <b>latest</b> backup file.
+## Features
 
-<sup>1</sup> retention time or versioning?
+### Backup
 
-![cognito backup and restore](./images/aws_cognito_backup_and_restore.png)
+- Runs **daily at midnight** (configurable via EventBridge rule).
+- Backs up:
+  - All **users** in a given Cognito User Pool.
+  - All **groups** in that User Pool (if configured).
+- Writes backup files to an **S3 bucket** in the same AWS account/region.
+- Maintains:
+  - Per-run backup files (e.g. `users-YYYYMMDDHHMM.csv`, `groups-YYYYMMDDHHMM.csv`).
+  - Two **pointer files** (e.g. `latest-users` and `latest-groups`) that store the names of the latest backup files for quick lookup.
 
+### Restore
 
-### FAQ
+- Restore is **manual / on demand** (e.g. invoked via Lambda, CLI, or Console).
+- Uses the **latest backup** file(s) from S3 (resolved via the pointer files).
+- Recreates users (and groups if configured) back into the target User Pool.
 
-#### Lambda Layer
-As per the docs, for Python runtimes, the Lambda layer should only have 1 subfolder called python so that the Lambda can access the layer content without the need to specify the path (or it needs to be a site package within python/lib/python3.9/site-packages).
+> **Note:** Backup and restore are designed to run in the **same AWS region** and typically the same AWS account.
 
-You have 2 subfolders - layer and then python.
+---
 
-Change your file structure to have your custom_module inside the python folder only.
+## Architecture Overview
 
-```
-layer.zip
-|
-+--- python
-     |
-     +--- custom_module
-          |
-          +--- __init__.py (contains the test() method)
-```
-Imported users are set to 'Email verified' BUT 'Reset Required' for password.
-![imported_users.png](./images/imported_users.png)
+High-level components:
 
-Import Job add multiple users as a batch.
-![import_users_job.png](./images/import_users_job.png)
+- **Lambda – Backup**
+  - Triggered by an **EventBridge** scheduled rule (e.g. every day at `00:00`).
+  - Uses the Cognito SDK to list users and groups.
+  - Generates CSV files and uploads them to S3.
+  - Updates the "latest" pointer objects.
+
+- **Lambda – Restore**
+  - Invoked manually (e.g. via test event, CLI, or API).
+  - Reads the "latest" backup filenames from S3.
+  - Downloads the matching files and imports users (and groups) into Cognito.
+
+- **S3 Bucket**
+  - **Versioning enabled.**
+  - Lifecycle rule:
+    - Keeps versions / backup files for **30 days**.
+    - Automatically deletes older versions and backup files after 30 days.
+
+![Cognito backup and restore](./images/aws_cognito_backup_and_restore.png)
+
+---
+
+## S3 Bucket Lifecycle & Versioning
+
+The S3 bucket used for backups is configured with:
+
+- **Versioning:**
+  - Every backup upload is stored as a versioned object.
+  - This allows you to roll back to previous backup files if needed (within the retention window).
+
+- **Lifecycle Policy:**
+  - Retain backup objects for **30 days**.
+  - After 30 days, older versions / objects are automatically deleted by S3.
+  - This keeps storage costs predictable while preserving recent history.
+
+Recommended layout (example):
+
+```text
+s3://<BUCKET_NAME>/
+  USERS/
+    users-2025-01-01-000000.csv
+    users-2025-01-02-000000.csv
+    ...
+    latest-users       # contains the file name of the latest users CSV
+  GROUPS/
+    groups-2025-01-01-000000.csv
+    groups-2025-01-02-000000.csv
+    ...
+    latest-groups      # contains the file name of the latest groups CSV
